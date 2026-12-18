@@ -2,6 +2,7 @@
 
 from collections import Counter
 from copy import copy, deepcopy
+import math
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -12,6 +13,7 @@ from openpyxl.drawing.spreadsheet_drawing import (
     OneCellAnchor,
     TwoCellAnchor,
 )
+from openpyxl.drawing.xdr import XDRPositiveSize2D
 from openpyxl.utils import column_index_from_string, get_column_letter
 from openpyxl.utils.cell import coordinate_from_string
 
@@ -393,7 +395,7 @@ class XlsxFormatter(BaseFormatter):
                     pass
 
     # ------------------------------------------------------------------
-    # Images (Crop srcRect, Margins/Anchor Position, Size & Borders)
+    # Images (Smart Crop srcRect, Margins/Anchor Position, Aspect-Locked Size)
     # ------------------------------------------------------------------
     @staticmethod
     def _extract_row_placement(anchor: Any) -> tuple[int, int]:
@@ -407,6 +409,99 @@ class XlsxFormatter(BaseFormatter):
             return anchor._from.row, anchor._from.rowOff
         return 0, 0
 
+    @staticmethod
+    def _col_width_emu(ws: Any, col_idx_0based: int) -> int:
+        col_dim = ws.column_dimensions.get(get_column_letter(col_idx_0based + 1))
+        w = col_dim.width if (col_dim is not None and col_dim.width is not None) else 8.43
+        px = max(8.0, math.floor(float(w) * 7.0 + 5.0))
+        return int(px * 9525)
+
+    @staticmethod
+    def _row_height_emu(ws: Any, row_idx_0based: int) -> int:
+        row_dim = ws.row_dimensions.get(row_idx_0based + 1)
+        default_pt = getattr(ws.sheet_format, "defaultRowHeight", None) or 15.0
+        h_pt = row_dim.height if (row_dim is not None and row_dim.height is not None) else float(default_pt)
+        return max(12700, int(float(h_pt) * 12700))
+
+    @classmethod
+    def _anchor_width_emu(cls, anchor: Any, ws: Any) -> int:
+        if isinstance(anchor, (OneCellAnchor, AbsoluteAnchor)) and getattr(anchor, "ext", None) is not None:
+            return max(91440, int(anchor.ext.cx or 91440))
+        if isinstance(anchor, TwoCellAnchor):
+            c1, c2 = anchor._from.col, anchor.to.col
+            if c2 <= c1:
+                return max(91440, int(anchor.to.colOff - anchor._from.colOff))
+            total = cls._col_width_emu(ws, c1) - int(anchor._from.colOff)
+            for c in range(c1 + 1, c2):
+                total += cls._col_width_emu(ws, c)
+            total += int(anchor.to.colOff)
+            return max(91440, total)
+        return 3810000
+
+    @classmethod
+    def _place_bottom_by_height(
+        cls,
+        ws: Any,
+        start_row: int,
+        start_row_off: int,
+        target_height_emu: int,
+    ) -> tuple[int, int]:
+        remaining = max(12700, int(target_height_emu)) + max(0, int(start_row_off))
+        r = start_row
+        while r < 20000:
+            rh = cls._row_height_emu(ws, r)
+            if remaining <= rh:
+                return r, max(0, int(remaining))
+            remaining -= rh
+            r += 1
+        return start_row + 1, 0
+
+    @staticmethod
+    def _crop_fractions(src_rect: Any) -> tuple[float, float, float, float]:
+        if src_rect is None:
+            return 0.0, 0.0, 0.0, 0.0
+        l = max(0.0, (src_rect.l or 0) / 100000.0)
+        t = max(0.0, (src_rect.t or 0) / 100000.0)
+        r = max(0.0, (src_rect.r or 0) / 100000.0)
+        b = max(0.0, (src_rect.b or 0) / 100000.0)
+        return l, t, r, b
+
+    @classmethod
+    def _select_compatible_crop(cls, tpl_img: Any, tgt_img: Any, tpl_src_rect: Any, tgt_src_rect: Any) -> Any:
+        """Copy template crop only when target bitmap matches template's raw aspect ratio.
+
+        Prevents double-cropping or chopping headers off screenshots that were pre-cropped
+        differently before insertion.
+        """
+        if tpl_src_rect is None:
+            return None
+
+        tpl_w = max(getattr(tpl_img, "width", 1) or 1, 1)
+        tpl_h = max(getattr(tpl_img, "height", 1) or 1, 1)
+        tgt_w = max(getattr(tgt_img, "width", 1) or 1, 1)
+        tgt_h = max(getattr(tgt_img, "height", 1) or 1, 1)
+
+        tpl_raw_aspect = tpl_w / tpl_h
+        tgt_raw_aspect = tgt_w / tgt_h
+
+        l, t, r, b = cls._crop_fractions(tpl_src_rect)
+        tpl_vis_w = tpl_w * max(0.05, 1.0 - l - r)
+        tpl_vis_h = tpl_h * max(0.05, 1.0 - t - b)
+        tpl_vis_aspect = tpl_vis_w / tpl_vis_h
+
+        raw_diff = abs(tgt_raw_aspect - tpl_raw_aspect) / tpl_raw_aspect
+        vis_diff = abs(tgt_raw_aspect - tpl_vis_aspect) / tpl_vis_aspect
+
+        # Target already matches the template's cropped visible aspect ratio (pre-cropped externally)
+        if raw_diff > 0.12 and vis_diff < raw_diff * 0.75:
+            return deepcopy(tgt_src_rect) if tgt_src_rect is not None else None
+
+        # Target has an unrelated aspect ratio (e.g. different height screenshot) -> don't chop headers
+        if raw_diff > 0.15:
+            return deepcopy(tgt_src_rect) if tgt_src_rect is not None else None
+
+        return deepcopy(tpl_src_rect)
+
     @classmethod
     def _sync_images(cls, tpl_ws: Any, tgt_ws: Any) -> None:
         tpl_images = getattr(tpl_ws, "_images", None) or []
@@ -414,11 +509,11 @@ class XlsxFormatter(BaseFormatter):
         if not tpl_images or not tgt_images:
             return
 
+        min_next_row = 0
         for idx, tgt_img in enumerate(tgt_images):
             tpl_img = tpl_images[min(idx, len(tpl_images) - 1)]
             tpl_anchor = tpl_img.anchor
             if isinstance(tpl_anchor, str):
-                # In-memory template image anchored only by cell coordinate
                 col_str, row_1based = coordinate_from_string(tpl_anchor)
                 col_idx = column_index_from_string(col_str) - 1
                 tgt_row, tgt_row_off = cls._extract_row_placement(tgt_img.anchor)
@@ -430,32 +525,60 @@ class XlsxFormatter(BaseFormatter):
                 tgt_img.anchor = new_anchor
                 continue
 
-            tgt_row, tgt_row_off = cls._extract_row_placement(tgt_img.anchor)
-            new_anchor = deepcopy(tpl_anchor)
+            tgt_row, _ = cls._extract_row_placement(tgt_img.anchor)
+            tgt_pic = getattr(tgt_img.anchor, "pic", None)
+            tgt_src_rect = tgt_pic.blipFill.srcRect if (tgt_pic is not None and tgt_pic.blipFill is not None) else None
+            tpl_pic = getattr(tpl_anchor, "pic", None)
+            tpl_src_rect = tpl_pic.blipFill.srcRect if (tpl_pic is not None and tpl_pic.blipFill is not None) else None
 
-            # For images matching template slots, copy exact row/col coordinates & crop;
-            # only preserve target row when target has extra images beyond template count.
-            if idx >= len(tpl_images):
-                if isinstance(new_anchor, TwoCellAnchor):
-                    row_span = max(0, tpl_anchor.to.row - tpl_anchor._from.row)
-                    new_anchor._from.row = tgt_row
-                    new_anchor.to.row = tgt_row + row_span
-                elif isinstance(new_anchor, OneCellAnchor):
-                    new_anchor._from.row = tgt_row
-                elif isinstance(new_anchor, AbsoluteAnchor):
-                    if isinstance(tgt_img.anchor, AbsoluteAnchor):
-                        new_anchor.pos.y = tgt_img.anchor.pos.y
+            chosen_src_rect = cls._select_compatible_crop(tpl_img, tgt_img, tpl_src_rect, tgt_src_rect)
+
+            # Compute undistorted height matching target image's visible pixels & template's width
+            disp_w_emu = cls._anchor_width_emu(tpl_anchor, tgt_ws)
+            tgt_w_px = max(getattr(tgt_img, "width", 1) or 1, 1)
+            tgt_h_px = max(getattr(tgt_img, "height", 1) or 1, 1)
+            fl, ft, fr, fb = cls._crop_fractions(chosen_src_rect)
+            vis_w_px = tgt_w_px * max(0.05, 1.0 - fl - fr)
+            vis_h_px = tgt_h_px * max(0.05, 1.0 - ft - fb)
+            disp_h_emu = max(91440, round(disp_w_emu * (vis_h_px / vis_w_px)))
+
+            new_anchor = deepcopy(tpl_anchor)
+            if isinstance(new_anchor, TwoCellAnchor):
+                start_row = max(tpl_anchor._from.row, min_next_row) if idx < len(tpl_images) else max(tgt_row, min_next_row)
+                new_anchor._from.row = start_row
+                end_row, end_row_off = cls._place_bottom_by_height(
+                    tgt_ws, start_row, new_anchor._from.rowOff, disp_h_emu
+                )
+                new_anchor.to.row = end_row
+                new_anchor.to.rowOff = end_row_off
+                new_anchor.editAs = "oneCell"
+                min_next_row = end_row + 1
+            elif isinstance(new_anchor, OneCellAnchor):
+                start_row = max(tpl_anchor._from.row, min_next_row) if idx < len(tpl_images) else max(tgt_row, min_next_row)
+                new_anchor._from.row = start_row
+                new_anchor.ext = XDRPositiveSize2D(cx=disp_w_emu, cy=disp_h_emu)
+                end_row, _ = cls._place_bottom_by_height(
+                    tgt_ws, start_row, new_anchor._from.rowOff, disp_h_emu
+                )
+                min_next_row = end_row + 1
+            elif isinstance(new_anchor, AbsoluteAnchor):
+                new_anchor.ext = XDRPositiveSize2D(cx=disp_w_emu, cy=disp_h_emu)
+                if idx >= len(tpl_images) and isinstance(tgt_img.anchor, AbsoluteAnchor):
+                    new_anchor.pos.y = tgt_img.anchor.pos.y
 
             if getattr(new_anchor, "pic", None) is not None:
                 if new_anchor.pic.nvPicPr is not None and new_anchor.pic.nvPicPr.cNvPr is not None:
                     new_anchor.pic.nvPicPr.cNvPr.id = idx + 1
                     new_anchor.pic.nvPicPr.cNvPr.name = f"Picture {idx + 1}"
-            elif getattr(tgt_img.anchor, "pic", None) is not None:
-                # Template has no pic override (uncropped); strip crop on target pic if present
-                tgt_pic = deepcopy(tgt_img.anchor.pic)
-                if tgt_pic.blipFill is not None:
-                    tgt_pic.blipFill.srcRect = None
-                new_anchor.pic = tgt_pic
+                if new_anchor.pic.blipFill is not None:
+                    new_anchor.pic.blipFill.srcRect = chosen_src_rect
+                if new_anchor.pic.spPr is not None and new_anchor.pic.spPr.xfrm is not None:
+                    new_anchor.pic.spPr.xfrm.ext = XDRPositiveSize2D(cx=disp_w_emu, cy=disp_h_emu)
+            elif tgt_pic is not None:
+                cloned_pic = deepcopy(tgt_pic)
+                if cloned_pic.blipFill is not None:
+                    cloned_pic.blipFill.srcRect = chosen_src_rect
+                new_anchor.pic = cloned_pic
 
             tgt_img.anchor = new_anchor
 

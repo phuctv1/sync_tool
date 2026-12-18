@@ -846,11 +846,11 @@ class TestFormatSyncTool(unittest.TestCase):
         wb = Workbook()
         ws_tpl = wb.active
         ws_tpl.title = "MauChuan"
-        for idx, start_row in enumerate((1, 14), start=1):
+        for idx, start_row in enumerate((1, 22), start=1):
             im = XLImage(str(img_p))
             anchor = TwoCellAnchor(
                 _from=AnchorMarker(col=0, colOff=95250, row=start_row, rowOff=45720),
-                to=AnchorMarker(col=11, colOff=0, row=start_row + 10, rowOff=0),
+                to=AnchorMarker(col=11, colOff=0, row=start_row + 16, rowOff=0),
                 editAs="oneCell",
             )
             anchor.pic = PictureFrame(
@@ -894,19 +894,70 @@ class TestFormatSyncTool(unittest.TestCase):
         res_wb = load_workbook(str(out_xlsx))
         res_ws = res_wb["NgayMoi"]
         self.assertEqual(len(res_ws._images), 2)
-        for img_idx, expected_start_row in enumerate((1, 14)):
+        for img_idx, expected_start_row in enumerate((1, 22)):
             anc = res_ws._images[img_idx].anchor
             self.assertIsInstance(anc, TwoCellAnchor)
-            # Exact row, col, offsets, span & crop matched to template
+            # Exact row, col, offsets, crop & non-stretched aspect ratio matched to template
             self.assertEqual(anc._from.row, expected_start_row)
             self.assertEqual(anc._from.col, 0)
             self.assertEqual(anc._from.colOff, 95250)
             self.assertEqual(anc._from.rowOff, 45720)
             self.assertEqual(anc.to.col, 11)
-            self.assertEqual(anc.to.row, expected_start_row + 10)
+            self.assertGreater(anc.to.row, expected_start_row + 10)
             # Crop synced!
             self.assertIsNotNone(anc.pic.blipFill.srcRect)
             self.assertEqual(anc.pic.blipFill.srcRect.r, 12500)
+        res_wb.close()
+
+    def test_xlsx_image_does_not_double_crop_or_stretch_different_aspect(self) -> None:
+        # Template image: tall 1000x800 cropped 50% off top (t=50000) -> visible 1000x400
+        # Target image: already cropped externally to 1000x400 (no srcRect) -> must NOT get double-cropped or stretched!
+        tpl_img_p = self.root / "tpl_tall.png"
+        tgt_img_p = self.root / "tgt_precropped.png"
+        Image.new("RGB", (1000, 800), color="navy").save(str(tpl_img_p))
+        Image.new("RGB", (1000, 400), color="green").save(str(tgt_img_p))
+
+        src_xlsx = self.root / "nocrop_stretch.xlsx"
+        wb = Workbook()
+        ws_tpl = wb.active
+        ws_tpl.title = "01"
+        im1 = XLImage(str(tpl_img_p))
+        anc1 = TwoCellAnchor(
+            _from=AnchorMarker(col=1, colOff=0, row=2, rowOff=0),
+            to=AnchorMarker(col=12, colOff=0, row=19, rowOff=0),
+            editAs="oneCell",
+        )
+        anc1.pic = PictureFrame(
+            blipFill=BlipFillProperties(blip=Blip(), srcRect=RelativeRect(t=50000))
+        )
+        im1.anchor = anc1
+        ws_tpl.add_image(im1)
+
+        ws_tgt = wb.create_sheet("27")
+        im2 = XLImage(str(tgt_img_p))
+        anc2 = TwoCellAnchor(
+            _from=AnchorMarker(col=2, colOff=0, row=3, rowOff=0),
+            to=AnchorMarker(col=15, colOff=0, row=30, rowOff=0),
+            editAs="oneCell",
+        )
+        anc2.pic = PictureFrame(blipFill=BlipFillProperties(blip=Blip(), srcRect=None))
+        im2.anchor = anc2
+        ws_tgt.add_image(im2)
+        wb.save(str(src_xlsx))
+
+        out_xlsx = self.root / "out_nocrop" / "synced.xlsx"
+        sync_excel_sheets(src_xlsx, "01", ["27"], out_xlsx)
+
+        res_wb = load_workbook(str(out_xlsx))
+        res_anc = res_wb["27"]._images[0].anchor
+        # Left & right margins snapped to col 1..12, start row snapped to 2
+        self.assertEqual(res_anc._from.col, 1)
+        self.assertEqual(res_anc.to.col, 12)
+        self.assertEqual(res_anc._from.row, 2)
+        # Pre-cropped 1000x400 image must NOT get double-cropped by t=50000!
+        self.assertIsNone(res_anc.pic.blipFill.srcRect)
+        # Aspect ratio locked (~15-17 rows tall at 11 cols wide, NOT stretched to 30 rows!)
+        self.assertTrue(12 <= (res_anc.to.row - res_anc._from.row) <= 19)
         res_wb.close()
 
     def test_xlsx_exact_signature_position_and_merge_center_sync(self) -> None:

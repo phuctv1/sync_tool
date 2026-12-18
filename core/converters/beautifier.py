@@ -10,7 +10,12 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Inches, Pt, RGBColor
+from openpyxl.chart.shapes import GraphicalProperties
+from openpyxl.drawing.fill import Blip, BlipFillProperties
+from openpyxl.drawing.geometry import PresetGeometry2D
 from openpyxl.drawing.line import LineProperties
+from openpyxl.drawing.picture import PictureFrame
+from openpyxl.drawing.spreadsheet_drawing import OneCellAnchor, TwoCellAnchor
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -406,11 +411,21 @@ def beautify_excel_workbook(wb: Any) -> None:
             ws.column_dimensions[letter].width = max(existing_w, width)
 
         # Align & frame embedded images cleanly
-        for xl_img in getattr(ws, "_images", []) or []:
+        for idx, xl_img in enumerate(getattr(ws, "_images", []) or [], start=1):
             anchor = getattr(xl_img, "anchor", None)
             if isinstance(anchor, (OneCellAnchor, TwoCellAnchor)):
                 if anchor._from.col == 0 and anchor._from.colOff == 0:
                     anchor._from.colOff = 95250  # 0.1" left margin breathing room
-                if getattr(anchor, "pic", None) is not None:
-                    if anchor.pic.spPr.ln is None:
-                        anchor.pic.spPr.ln = LineProperties(w=9525, solidFill=_IMG_BORDER_HEX)
+                if getattr(anchor, "pic", None) is None:
+                    pic = PictureFrame(
+                        blipFill=BlipFillProperties(blip=Blip(cstate="print")),
+                        spPr=GraphicalProperties(),
+                    )
+                    pic.nvPicPr.cNvPr.id = idx
+                    pic.nvPicPr.cNvPr.name = f"Image {idx}"
+                    pic.spPr.prstGeom = PresetGeometry2D(prst="rect")
+                    anchor.pic = pic
+                if anchor.pic.spPr is None:
+                    anchor.pic.spPr = GraphicalProperties()
+                if anchor.pic.spPr.ln is None:
+                    anchor.pic.spPr.ln = LineProperties(w=9525, solidFill=_IMG_BORDER_HEX)
